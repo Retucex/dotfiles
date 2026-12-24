@@ -1,0 +1,18 @@
+{
+  "Name": "Deck Controls",
+  "Description": "Volume, per-app mixer, output switching, mic, Spotify and monitor toggle",
+  "Author": "samhl",
+  "Version": "1.0.0",
+  "Category": "Deck Controls",
+  "Icon": "icons/plugin",
+  "CodePath": "plugin.mjs",
+  "OS": [{ "Platform": "linux" }],
+  "Actions": [
+    { "UUID": "com.samhl.deckcontrols.volume",  "Name": "Volume down/up/mute", "Icon": "icons/plugin", "DisableAutomaticStates": true, "VisibleInActionsList": false, "States": [{ "ShowTitle": false }] },
+    { "UUID": "com.samhl.deckcontrols.output",  "Name": "Switch Output Device", "Icon": "icons/plugin", "DisableAutomaticStates": true, "States": [{ "ShowTitle": false }] },
+    { "UUID": "com.samhl.deckcontrols.mic",     "Name": "Mute Microphone", "Icon": "icons/plugin", "DisableAutomaticStates": true, "States": [{ "ShowTitle": false }] },
+    { "UUID": "com.samhl.deckcontrols.monitors","Name": "Toggle Monitors", "Icon": "icons/plugin", "DisableAutomaticStates": true, "States": [{ "ShowTitle": false }] },
+    { "UUID": "com.samhl.deckcontrols.spotify", "Name": "Spotify Control", "Icon": "icons/plugin", "DisableAutomaticStates": true, "VisibleInActionsList": false, "States": [{ "ShowTitle": false }] },
+    { "UUID": "com.samhl.deckcontrols.mixer",   "Name": "App Mixer Cell", "Icon": "icons/plugin", "DisableAutomaticStates": true, "VisibleInActionsList": false, "States": [{ "Image": "icons/blank", "ShowTitle": false }] }
+  ]
+}

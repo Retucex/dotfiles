@@ -1,5 +1,7 @@
-# Desktop-only: Sunshine game streaming (headless display + monitor toggles)
+# Desktop-only: Sunshine game streaming (headless display + monitor toggles), Stream Deck
 {{ if ne .chezmoi.hostname "SamPC" }}
 .config/sunshine
 .config/wireplumber/wireplumber.conf.d/51-bluetooth-no-autoswitch.conf
+.config/opendeck
+link-opendeck-profiles.sh
 {{ end }}
