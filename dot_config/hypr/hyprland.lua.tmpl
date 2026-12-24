@@ -322,6 +322,16 @@ hl.window_rule({
 })
 
 hl.window_rule({
+    -- Sunshine streams the composited output, so keep Steam and games fully
+    -- opaque. Lua rules ignore "override"; the factor cancels the global
+    -- active/inactive opacity (0.98/0.90) and the result is clamped to 1
+    name  = "steam-opaque",
+    match = { class = "^(steam|steam_app_.*)$" },
+
+    opacity = "1.12 1.12",
+})
+
+hl.window_rule({
     name  = "move-hyprland-run",
     match = { class = "hyprland-run" },
 
@@ -335,11 +345,52 @@ local d4Moved = {}
 local function isolateDiablo(w)
     if w.title ~= "Diablo IV" or d4Moved[w.address] then return end
     d4Moved[w.address] = true
-    hl.dispatch(hl.dsp.window.move({ workspace = nextEmptyWorkspace(), window = "address:" .. w.address }))
+    -- Wine opens it on a physical monitor even when HEADLESS-1 is the Xwayland
+    -- primary, so during a Sunshine stream put the fresh workspace on HEADLESS-1
+    if hl.get_monitor("HEADLESS-1") then
+        hl.dispatch(hl.dsp.focus({ monitor = "HEADLESS-1" }))
+    end
+    local ws = nextEmptyWorkspace()
+    hl.dispatch(hl.dsp.window.move({ workspace = ws, window = "address:" .. w.address }))
+    hl.dispatch(hl.dsp.focus({ workspace = ws }))
 end
 hl.on("window.open",  isolateDiablo)
 hl.on("window.title", isolateDiablo)
 hl.on("window.close", function(w) d4Moved[w.address] = nil end)
+
+-- While a Sunshine stream's HEADLESS-1 exists, keep Steam and its games on it
+-- so they don't follow focus onto a physical monitor nobody is looking at
+local function sendToHeadless(w)
+    if w.class ~= "steam" and not w.class:match("^steam_app_") then return end
+    local m = hl.get_monitor("HEADLESS-1")
+    if not m or (w.monitor and w.monitor.name == m.name) then return end
+    local ws = hl.get_active_workspace(m)
+    if not ws or not ws.id then return end
+    hl.dispatch(hl.dsp.window.move({ workspace = ws.id, window = "address:" .. w.address }))
+end
+hl.on("window.open",  sendToHeadless)
+hl.on("window.class", sendToHeadless)
+{{- if eq .chezmoi.hostname "SamPC" }}
+
+hl.window_rule({
+    -- PoE2 drops out of fullscreen and gets tiled, so open it fullscreen on the
+    -- 4K monitor and ignore its own fullscreen/unfullscreen requests
+    name  = "poe2-fullscreen",
+    match = { class = "^steam_app_2694490$" },
+
+    monitor        = "DP-2",
+    fullscreen     = true,
+    suppress_event = "fullscreen maximize fullscreenoutput",
+})
+
+-- Xwayland forgets its primary output when monitors are turned off, and
+-- Wine/Proton games then pick a portrait monitor. During a Sunshine stream
+-- HEADLESS-1 is the primary, so leave it alone
+hl.on("monitor.added", function()
+    if hl.get_monitor("HEADLESS-1") then return end
+    hl.exec_cmd("sleep 1; xrandr --output DP-2 --primary")
+end)
+{{- end }}
 
 hl.layer_rule({
     name    = "no_anim_for_selection",
