@@ -1,4 +1,4 @@
-// OpenDeck plugin: volume, output device, mic, per-app mixer, Spotify, monitors.
+// OpenDeck plugin: volume, output device, mic, per-app mixer, Spotify, monitors, system stats.
 // Needs Node 22+ (built-in WebSocket), pactl, playerctl, hyprctl. No npm packages.
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
@@ -12,6 +12,8 @@ const HOME = os.homedir();
 const MONITOR_SCRIPT = `${HOME}/.config/hypr/scripts/toggle-monitors.fish`;
 const STEP = 5; // volume step, percent
 const COLS = 8; // apps per mixer page
+const STATS_MS = 2000; // how often system stats refresh
+const STATS_CMD = ["kitty", "btop"]; // opened by pressing a stats key
 const PREFIX = "com.samhl.deckcontrols.";
 
 const run = async (cmd, ...args) =>
@@ -21,7 +23,7 @@ const pactlJson = async (...args) => JSON.parse(await run("pactl", "-f", "json",
 // ---------------------------------------------------------------- state
 const state = {
   sinks: [], defaultSink: "", mic: null, apps: [],
-  spotify: null, monitorsOff: false, page: 0,
+  spotify: null, monitorsOff: false, page: 0, stats: null,
 };
 const keys = new Map(); // context -> { kind, settings, last }
 
@@ -171,6 +173,75 @@ function followHyprland() {
   sock.on("close", () => setTimeout(followHyprland, 5000));
 }
 
+// ---------------------------------------------------------------- system stats
+const read = (f) => { try { return fs.readFileSync(f, "utf8"); } catch { return ""; } };
+const DISKS = (() => { try { return fs.readdirSync("/sys/block").filter((d) => /^(nvme|sd|vd|mmcblk)/.test(d)); } catch { return []; } })();
+// The graphics card is the GPU with the most memory (this skips the one built into the CPU).
+const GPU = (() => {
+  let best = null;
+  try {
+    for (const card of fs.readdirSync("/sys/class/drm").filter((c) => /^card\d+$/.test(c))) {
+      const dir = `/sys/class/drm/${card}/device`, vram = Number(read(`${dir}/mem_info_vram_total`));
+      if (vram && vram > (best?.vram ?? 0)) best = { dir, vram };
+    }
+    const hw = fs.readdirSync(`${best.dir}/hwmon`)[0];
+    const label = [2, 1].find((n) => read(`${best.dir}/hwmon/${hw}/temp${n}_label`)); // 2 = junction (hotspot), 1 = edge
+    best.temp = `${best.dir}/hwmon/${hw}/temp${label}_input`;
+  } catch {}
+  return best;
+})();
+
+const CPU_TEMP = (() => {
+  try {
+    const hw = fs.readdirSync("/sys/class/hwmon").find((h) => /^(k10temp|coretemp)$/.test(read(`/sys/class/hwmon/${h}/name`).trim()));
+    return hw && `/sys/class/hwmon/${hw}/temp1_input`;
+  } catch { return null; }
+})();
+
+let previous = null;
+function sampleStats() {
+  const cpu = read("/proc/stat").split("\n")[0].trim().split(/\s+/).slice(1, 9).map(Number);
+  const mem = read("/proc/meminfo"), kb = (k) => Number(mem.match(new RegExp(`^${k}:\\s+(\\d+)`, "m"))?.[1] ?? 0);
+  const now = { t: performance.now(), idle: cpu[3] + cpu[4], total: cpu.reduce((a, b) => a + b, 0), rd: 0, wr: 0, rx: 0, tx: 0 };
+  for (const l of read("/proc/diskstats").split("\n")) {
+    const f = l.trim().split(/\s+/);
+    if (DISKS.includes(f[2])) { now.rd += f[5] * 512; now.wr += f[9] * 512; }
+  }
+  const iface = read("/proc/net/route").split("\n").slice(1).map((l) => l.split("\t"))
+    .filter((f) => f[1] === "00000000").sort((a, b) => a[6] - b[6])[0]?.[0];
+  const net = read("/proc/net/dev").split("\n").find((l) => l.trim().startsWith(`${iface}:`))?.split(":")[1].trim().split(/\s+/);
+  if (net) { now.rx = Number(net[0]); now.tx = Number(net[8]); }
+  const p = previous;
+  previous = { ...now, iface };
+  if (!p || now.total === p.total) return;
+  const rate = (k) => Math.max(0, ((now[k] - p[k]) / (now.t - p.t)) * 1000);
+  const sameNet = p.iface === iface;
+  state.stats = {
+    cpu: Math.round(100 * (1 - (now.idle - p.idle) / (now.total - p.total))),
+    ram: Math.round(100 * (1 - kb("MemAvailable") / (kb("MemTotal") || 1))),
+    ramGB: (kb("MemTotal") - kb("MemAvailable")) / 1048576,
+    cpuTemp: CPU_TEMP && Math.round(read(CPU_TEMP) / 1000),
+    gpu: GPU && { busy: Number(read(`${GPU.dir}/gpu_busy_percent`)), temp: Math.round(read(GPU.temp) / 1000) },
+    rd: rate("rd"), wr: rate("wr"), rx: sameNet ? rate("rx") : 0, tx: sameNet ? rate("tx") : 0, online: !!iface,
+  };
+  render(); // only keys whose picture changed are sent
+}
+
+// Runs only while a stats key is on screen.
+let statsTimer = null;
+function updateStatsTimer() {
+  const wanted = [...keys.values()].some((k) => k.kind === "stats");
+  if (wanted && !statsTimer) {
+    previous = null;
+    sampleStats();
+    setTimeout(() => statsTimer && sampleStats(), 400);
+    statsTimer = setInterval(sampleStats, STATS_MS);
+  } else if (!wanted && statsTimer) {
+    clearInterval(statsTimer);
+    statsTimer = null;
+  }
+}
+
 // ---------------------------------------------------------------- drawing
 const C = { fg: "#f2f2f5", dim: "#7b7f8c", red: "#ff5c5c", green: "#1ed760", blue: "#5aa9ff" };
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -236,6 +307,22 @@ const draw = {
     const icon = s?.playing ? solid("M54 28H64V74H54ZM80 28H90V74H80Z", C.green) : solid("M56 26V76L96 51Z", s ? C.green : C.dim);
     return svg(icon + (s ? text(clip(s.title || "Spotify", 13), 104, 19) + text(clip(s.artist || "", 15), 127, 16, C.dim) : text("Open Spotify", 112, 19, C.dim)));
   },
+  stats({ op }) {
+    const s = state.stats;
+    const cell = (x, anchor, str, y, size, fill) => text(str, y, size, fill).replace('x="72"', `x="${x}"`).replace('"middle"', `"${anchor}"`);
+    const row = (label, value, y, color = C.fg) => cell(16, "start", label, y, 21, C.dim) + cell(128, "end", value, y, 27, color);
+    const heat = (v, warm, hot, normal) => (v >= hot ? C.red : v >= warm ? "#ffb454" : normal);
+    const speed = (b) => { const m = b / 1e6; return m < 0.1 ? "0" : m < 10 ? m.toFixed(1) : String(Math.round(m)); };
+    const head = (title) => text(title, 28, 19, C.dim);
+    if (op === "cpu") return svg(row("CPU", s ? `${s.cpu}%` : "–", 46) + bar(s?.cpu ?? 0, heat(s?.cpu, 70, 90, C.blue), 57)
+      + row("Temp", s?.cpuTemp ? `${s.cpuTemp}°` : "–", 108, heat(s?.cpuTemp, 85, 95, C.fg)) + bar(s?.cpuTemp ?? 0, heat(s?.cpuTemp, 85, 95, C.blue), 119));
+    if (op === "ram") return svg(row("RAM", s ? `${s.ram}%` : "–", 46) + bar(s?.ram ?? 0, heat(s?.ram, 75, 90, C.blue), 57)
+      + row("GB", s ? s.ramGB.toFixed(1) : "–", 108));
+    if (op === "gpu") return svg(row("GPU", s?.gpu ? `${s.gpu.busy}%` : "–", 46) + bar(s?.gpu?.busy ?? 0, C.blue, 57)
+      + row("Temp", s?.gpu ? `${s.gpu.temp}°` : "–", 108, heat(s?.gpu?.temp, 90, 105, C.fg)) + bar(s?.gpu ? (s.gpu.temp / 110) * 100 : 0, heat(s?.gpu?.temp, 90, 105, C.blue), 119));
+    if (op === "disk") return svg(head("Disk MB/s") + row("Read", s ? speed(s.rd) : "–", 74) + row("Write", s ? speed(s.wr) : "–", 116));
+    return svg(head(s && !s.online ? "Offline" : "Net MB/s") + row("↓", s ? speed(s.rx) : "–", 74) + row("↑", s ? speed(s.tx) : "–", 116));
+  },
   mixer({ role, col = 0 }) {
     const pages = Math.max(1, Math.ceil(state.apps.length / COLS));
     if (role === "prev") return state.page > 0 ? svg(line("M84 40L52 72L84 104") + text(`${state.page + 1}/${pages}`, 134, 18, C.dim)) : BLANK;
@@ -273,7 +360,7 @@ function redrawLater() {
 }
 
 // Used when a key is added by hand in OpenDeck without settings.
-const DEFAULTS = { volume: { op: "mute" }, spotify: { op: "play-pause" }, mixer: { role: "app" } };
+const DEFAULTS = { stats: { op: "cpu" }, volume: { op: "mute" }, spotify: { op: "play-pause" }, mixer: { role: "app" } };
 
 // ---------------------------------------------------------------- presses
 const stepped = (vol, dir) => Math.max(0, Math.min(100, vol + dir * STEP));
@@ -310,6 +397,9 @@ const press = {
     else if (op === "loop") await run("playerctl", ...p, "loop", { None: "Playlist", Playlist: "Track" }[state.spotify.loop] ?? "None");
     else await run("playerctl", ...p, op);
     spotifySoon();
+  },
+  async stats() {
+    spawn(STATS_CMD[0], STATS_CMD.slice(1), { detached: true, stdio: "ignore", cwd: HOME }).on("error", (e) => console.error(e.message)).unref();
   },
   async mixer({ role, col = 0 }) {
     if (role === "prev" || role === "next") {
@@ -365,9 +455,10 @@ ws.onmessage = ({ data }) => {
   if (m.event === "willAppear" || m.event === "didReceiveSettings") {
     const kind = m.action.slice(PREFIX.length);
     keys.set(m.context, { kind, settings: { ...DEFAULTS[kind], ...m.payload.settings } });
+    updateStatsTimer();
     render();
     redrawLater();
-  } else if (m.event === "willDisappear") keys.delete(m.context);
+  } else if (m.event === "willDisappear") { keys.delete(m.context); updateStatsTimer(); }
   else if (m.event === "keyDown") keyDown(m.context);
   else if (m.event === "keyUp" && keys.has(m.context)) keys.get(m.context).held = null;
 };
